@@ -45,6 +45,7 @@ def checkpoint(tmp_path, monkeypatch):
     tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9],
                        [3, 4, 5, 6, 7, 8, 9, 10], [4, 5, 6, 7, 8, 9, 10, 11]], dtype=mx.int32)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
     yield source, tokens
     configure_mtp_runtime(source, enabled=False)
@@ -276,6 +277,9 @@ def test_long_windows_pack_whole_documents_and_build(checkpoint, tmp_path, monke
     from omlx import oqt
 
     source, tokens = checkpoint
+    import omlx.oq as oq
+
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: _CharTok())
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: _CharTok())
     docs = tmp_path / "long.jsonl"
     docs.write_text("".join(json.dumps({"text": f"session {i}: " + "abc " * 10}) + "\n" for i in range(6)))

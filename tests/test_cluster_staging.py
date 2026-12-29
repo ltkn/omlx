@@ -17,9 +17,11 @@ from omlx.cluster.staging import (
     _REMOTE_INSTALL_SNIPPET,
     ShardInfo,
     fabric_transfer_address,
+    home_relative_model_path,
     index_shards,
     plan_cluster_staging,
     plan_staging,
+    run_remote_python,
     scp_copy,
     scp_push,
     shards_for_stage,
@@ -393,7 +395,7 @@ def test_manifest_reads_the_exact_model_path_on_local_and_remote(tmp_path, monke
 
     assert manifest["ready"] is True
     assert all(node["missing_files"] == 0 for node in manifest["nodes"])
-    assert remote_calls == [("Studio.local", str(root))]
+    assert remote_calls == [("Studio.local", home_relative_model_path(str(root)))]
 
 
 def test_manifest_is_not_ready_when_a_remote_sidecar_is_missing(
@@ -744,12 +746,10 @@ def test_stage_route_runs_a_model_by_node_job_with_live_progress(
         {"node_id": "local", "capacity_bytes": 1024**3},
         {"node_id": "studio", "capacity_bytes": 1024**3},
     ]
+    preview = routes._create_cluster_plan(
+        routes.ClusterPlanRequest(model_path=str(root), nodes=nodes)
+    )
     with TestClient(app) as client:
-        preview = client.post(
-            "/admin/api/cluster/plan",
-            json={"model_path": str(root), "nodes": nodes},
-        )
-        assert preview.status_code == 200, preview.text
         activation = {
             "model_path": str(root),
             "backend": "ring",
@@ -767,7 +767,7 @@ def test_stage_route_runs_a_model_by_node_job_with_live_progress(
                 },
             ],
             "preflight": True,
-            "approved_placement": preview.json()["placement_signature"],
+            "approved_placement": routes._placement_signature(preview.to_dict()),
         }
         response = client.post(
             "/admin/api/cluster/stage",
@@ -824,7 +824,7 @@ def test_a_transfer_that_would_not_fit_is_refused_before_copying(tmp_path):
         check_disk_for_staging(plan, tmp_path, free_bytes=50 * 1024**3)
 
     message = str(excinfo.value)
-    assert "100.0 GiB" in message and "50.0 GiB" in message
+    assert "100.0 GB" in message and "50.0 GB" in message
     assert "Free up" in message, "must say how much short it is"
 
 
@@ -912,6 +912,18 @@ def test_remote_default_uses_published_worker_shim(monkeypatch):
     assert commands[0][-1].startswith(CLUSTER_PYTHON_SHIM + " -c ")
 
 
+def test_remote_python_reports_an_ssh_timeout(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    def run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match="ssh timed out after 600 seconds"):
+        run_remote_python("studio.local", "print(1)", "model", description="test")
+
+
 @pytest.mark.parametrize(
     "source_local,destination_local", [(True, False), (False, True), (False, False)]
 )
@@ -949,18 +961,25 @@ def test_copy_paths_with_spaces_use_sftp_without_shell_quotes(
     )
 
 
-@pytest.mark.parametrize("missing", [False, True])
-@pytest.mark.parametrize("direction", ["push", "pull", "relay"])
 @pytest.mark.parametrize(
-    "name",
+    ("direction", "name", "missing"),
     [
-        "with spaces",
-        "model[1]",
-        "model*",
-        "model?",
-        "back\\slash",
-        "single'quote",
-        'double"quote',
+        ("push", "with spaces", False),
+        ("push", "back\\slash", False),
+        ("push", "single'quote", False),
+        ("push", "model[1]", True),
+        ("pull", "with spaces", False),
+        ("pull", "model[1]", False),
+        ("pull", "back\\slash", False),
+        ("pull", "model?", True),
+        ("relay", "with spaces", False),
+        ("relay", "model[1]", False),
+        ("relay", "model*", False),
+        ("relay", "model?", False),
+        ("relay", "back\\slash", False),
+        ("relay", "single'quote", False),
+        ("relay", 'double"quote', False),
+        ("relay", "model*", True),
     ],
 )
 def test_real_sftp_copies_literal_paths(

@@ -199,6 +199,20 @@ def _is_oqh_expert_set(module) -> bool:
     )
 
 
+def install_expert_rotation(expert) -> bool:
+    """Give w1 and w3 of a DeepSeek V4.1 expert set one shared rotation key.
+
+    ``install`` calls it for every module it walks. An offloaded expert sits
+    behind its wrapper, out of that walk, and its tensors never reach the
+    load hook, so the offload plan installs the rotation itself.
+    """
+    if not _is_oqh_expert_set(expert):
+        return False
+    _bind_readers(None, [expert.w1, expert.w3])
+    _set(expert, "_oqh_installed", True)
+    return True
+
+
 def _verify_switch_glu(original):
     """Run oQh experts in row-exact MTP verify through the decode arithmetic."""
 
@@ -267,6 +281,8 @@ def _bind_readers(norm, readers) -> None:
     if (
         first is None
         or not isinstance(norm, nn.RMSNorm)
+        # Hy4-flash's experts read a latent projection of the norm output.
+        or norm["weight"].shape[-1] != width
         or width % 256
         or width > 8192
         or first.block != 256
@@ -357,13 +373,8 @@ def install(model: nn.Module) -> int:
         _set(module, "_oqh_installed", True)
         count += 1
     for _, module in model.named_modules():
-        if _is_oqh_glu(module) and _install_mlp(module):
-            count += 1
-        elif _is_oqh_expert_set(module):
-            # Its forward weights routes before w2, so only the rotation of
-            # the shared input is shared.
-            _bind_readers(None, [module.w1, module.w3])
-            _set(module, "_oqh_installed", True)
+        installed = _is_oqh_glu(module) and _install_mlp(module)
+        if installed or install_expert_rotation(module):
             count += 1
     if count:
         verifier = Qwen3_5BatchInvariantForward
@@ -376,3 +387,25 @@ def install(model: nn.Module) -> int:
             if not getattr(original, "_omlx_oqh", False):
                 setattr(verifier, name, wrap(original))
     return count
+
+
+def release_wrapped(model: nn.Module) -> list[tuple[nn.Module, type]]:
+    """Give fused MLPs whose projections are not all oQh linears their own forward.
+
+    A wrapper around an oQh projection, such as a LoRA adapter, has no
+    matmul_rotated; the class forward calls each projection, and the norm
+    fusion still hands the rotated input to the wrapped oQh linear. Returns the
+    released modules with the fused class that gives them their fusion back.
+    """
+    released = []
+    names = ("gate_proj", "up_proj", "down_proj")
+    for _, module in model.named_modules():
+        cls = type(module)
+        if not issubclass(cls, (_FusedMLP, _FusedSwitchGLU)):
+            continue
+        if all(isinstance(getattr(module, n, None), OQH_MODULES) for n in names):
+            continue
+        # _rebase built cls as (mixin, original class).
+        module.__class__ = cls.__bases__[1]
+        released.append((module, cls))
+    return released
