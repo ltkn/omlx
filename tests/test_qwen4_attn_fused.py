@@ -47,8 +47,98 @@ q35_language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
 q35_verifier = importlib.import_module("mlx_vlm.models.qwen3_5.speculative_verifier")
 
 requires_kernels = pytest.mark.skipif(
-    attn_fused._gpu_class() != "d", reason="MLX's vector SDPA plan is transcribed for 'd' GPUs"
+    not attn_fused.rows_available(),
+    reason="the fused attention rows are not available on this GPU",
 )
+
+
+def _plan_boundaries() -> list[tuple[int, int]]:
+    """(keys, rows) windows whose rows share this GPU class's SDPA plan, on
+    and just past its boundaries ('d': 1024 keys, 16K range; 's': 1024 keys
+    then 8192 and 32768 partitions; 'g': 4096 keys)."""
+    devc = attn_fused._gpu_class()
+    if devc == "d":
+        return [
+            (1023, 1),
+            (1023, 8),
+            (1024, 1),
+            (1032, 8),
+            (16383, 1),
+        ]
+    if devc == "s":
+        return [
+            (1023, 1),
+            (1023, 8),
+            (1024, 1),
+            (1032, 8),
+            (8192, 1),
+            (8185, 8),
+            (8193, 1),
+            (8200, 8),
+            (32768, 1),
+        ]
+    if devc == "g":
+        return [
+            (2048, 1),
+            (2048, 8),
+            (4095, 1),
+            (4088, 8),
+            (4096, 1),
+            (4103, 8),
+        ]
+    return []
+
+
+def test_row_plan_matches_mlx_vector_plan(monkeypatch):
+    """The transcribed plans equal the MLX 0.33 vector-SDPA plan table the
+    fork's verify attention transcribes, on every GPU class, and windows that
+    cross a plan boundary fall back to MLX."""
+    from omlx.patches import qwen35_verify_sdpa_split as split
+
+    for devc, max_keys in (("d", 16384), ("s", 32769), ("g", 32769)):
+        monkeypatch.setattr(attn_fused, "_gpu_class", lambda devc=devc: devc)
+        monkeypatch.setattr(split, "_gpu_class", lambda devc=devc: devc)
+        for keys in (
+            0,
+            1,
+            1023,
+            1024,
+            1025,
+            4095,
+            4096,
+            4097,
+            8192,
+            8193,
+            16383,
+            16384,
+            32768,
+            32769,
+        ):
+            if keys >= max_keys:
+                assert attn_fused.row_plan(keys, keys) is None
+            else:
+                assert attn_fused.row_plan(keys, keys) == split._vector_plan(
+                    keys, 12, 1
+                )
+
+    monkeypatch.setattr(attn_fused, "_gpu_class", lambda: "s")
+    assert attn_fused.row_plan(1017, 1024) is None
+    assert attn_fused.row_plan(1024, 1024) == (2, 64)
+    assert attn_fused.row_plan(1025, 1032) == (2, 128)
+    assert attn_fused.row_plan(8185, 8192) == (2, 128)
+    assert attn_fused.row_plan(8193, 8200) == (2, 256)
+    assert attn_fused.row_plan(32768, 32768) == (2, 256)
+    assert attn_fused.row_plan(32769, 32769) is None
+
+    monkeypatch.setattr(attn_fused, "_gpu_class", lambda: "g")
+    assert attn_fused.row_plan(4088, 4095) == (1,)
+    assert attn_fused.row_plan(4088, 4096) is None
+    assert attn_fused.row_plan(4096, 4103) == (2, 64)
+
+    monkeypatch.setattr(attn_fused, "_gpu_class", lambda: "d")
+    assert attn_fused.row_plan(1017, 1024) is None
+    assert attn_fused.row_plan(1024, 1032) == (2, 128)
+    assert attn_fused.row_plan(16384, 16384) is None
 
 
 def _float_cache_sdpa(queries, keys, values, cache, scale, mask, sinks=None):
@@ -397,6 +487,25 @@ def test_sdpa_gate_matches_mlx(keys, rows, spread, dtype):
     assert attn_fused.ready(dtype, 24, 2, 256, 64, 3)
     got = attn_fused.dense_sdpa_gate(queries, k, v, mx.sigmoid(gate), 0.0625, plan)
     want = _mlx_sdpa_gate(queries, k, v, gate, 0.0625)
+    assert _bit_equal(got, want)
+
+
+@requires_kernels
+@pytest.mark.parametrize("keys,rows", _plan_boundaries())
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16])
+def test_sdpa_gate_matches_mlx_at_plan_boundaries(keys, rows, dtype):
+    plan = attn_fused.row_plan(keys - rows + 1, keys)
+    assert plan is not None
+    mx.random.seed(keys * 16 + rows)
+    key_buffer = (mx.random.normal((1, 2, keys, 256)) * 2).astype(dtype)
+    value_buffer = mx.random.normal((1, 2, keys, 256)).astype(dtype)
+    queries = mx.random.normal((1, 24, rows, 256)).astype(dtype)
+    gate = (mx.random.normal((rows, 24 * 256)) * 4).astype(dtype)
+    assert attn_fused.ready(dtype, 24, 2, 256, 64, 3)
+    got = attn_fused.dense_sdpa_gate(
+        queries, key_buffer, value_buffer, mx.sigmoid(gate), 0.0625, plan
+    )
+    want = _mlx_sdpa_gate(queries, key_buffer, value_buffer, gate, 0.0625)
     assert _bit_equal(got, want)
 
 
